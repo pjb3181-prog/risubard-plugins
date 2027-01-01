@@ -1,7 +1,7 @@
 //@name risubard_persona_control
 //@api 3.0
-//@display-name 페르소나 인식·상식개변·최면 제어 v1.4.0
-//@version 1.4.0
+//@display-name 페르소나 인식·상식개변·최면 제어 v1.4.1
+//@version 1.4.1
 //@update-url https://raw.githubusercontent.com/pjb3181-prog/risubard-plugins/main/persona-control/risubard-persona-control.js
 //@arg enabled string 플러그인 사용 여부 (기본 true, 끄려면 false)
 //@arg scope string 적용 범위 (기본 model_only, 보조 요청도 포함하려면 all)
@@ -2271,16 +2271,20 @@ async function generateCondition(R, ruleText, { timeoutMs = AUTO_TIMEOUT_MS } = 
     const call = Promise.resolve(R.runLLMModel({
       messages: [{ role: 'user', content: buildConditionPrompt(ruleText) }],
       mode: 'otherAx',
+      allowPlugins: true, // sub model may be a plugin model (pluginmodel:::); blocked otherwise
     }));
     const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), timeoutMs); });
     const res = await Promise.race([call, timeout]);
     if (!res || res.type === 'fail' || typeof res.result !== 'string') {
-      return { status: 'failed', condition: '', reason: 'error' };
+      const detail = res && typeof res.result === 'string' ? res.result.slice(0, 160) : 'empty response';
+      console.warn('[PPC] auto condition failed:', detail);
+      return { status: 'failed', condition: '', reason: detail };
     }
     const condition = parseConditionResponse(res.result);
     return condition ? { status: 'set', condition } : { status: 'always', condition: '' };
   } catch (err) {
-    return { status: 'failed', condition: '', reason: err?.message === 'timeout' ? 'timeout' : 'error' };
+    console.warn('[PPC] auto condition error:', err);
+    return { status: 'failed', condition: '', reason: err?.message === 'timeout' ? 'timeout' : String(err?.message || err).slice(0, 160) };
   } finally {
     clearTimeout(timer);
   }
@@ -2301,7 +2305,7 @@ require('./prompt.js');
 const { makeBeforeRequest, stripRulesBlockFromText } = globalThis.PpcPrompt;
 
 const modes = { normal: '정상', unrecognized: '인지 불가', tactile: '촉감만' };
-const VERSION = '1.4.0';
+const VERSION = '1.4.1';
 const title = '페르소나 인식·상식개변·최면 제어';
 
 async function config(R) {
@@ -2694,7 +2698,7 @@ function renderControls(article, adapter, ctx, state, status) {
     } catch { /* panel may be closed */ }
     if (out.status === 'set') status('저장됨 · 조건 자동 입력: ' + out.condition);
     else if (out.status === 'always') status(force ? '조건 없음 · 항상 적용으로 바꿨어.' : '저장됨 · 항상 적용되는 상식이라 조건은 비워 뒀어.');
-    else if (out.status === 'failed') status('조건 자동 생성 실패 — 나중에 수정 가능', true);
+    else if (out.status === 'failed') status('조건 자동 생성 실패 — 나중에 수정 가능' + (out.reason ? ' (' + out.reason + ')' : ''), true);
     else status('저장됨');
   }
 
