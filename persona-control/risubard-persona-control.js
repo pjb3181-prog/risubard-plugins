@@ -1,7 +1,7 @@
 //@name risubard_persona_control
 //@api 3.0
-//@display-name 페르소나 인식·상식개변·최면 제어 v1.5.1
-//@version 1.5.1
+//@display-name 페르소나 인식·상식개변·최면 제어 v1.6.0
+//@version 1.6.0
 //@update-url https://raw.githubusercontent.com/pjb3181-prog/risubard-plugins/main/persona-control/risubard-persona-control.js
 //@arg enabled string 플러그인 사용 여부 (기본 true, 끄려면 false)
 //@arg scope string 적용 범위 (기본 model_only, 보조 요청도 포함하려면 all)
@@ -22,6 +22,7 @@
 const SCHEMA_VERSION = 1;
 const KEY_PREFIX = 'ppc:v1:';
 const INDEX_KEY = 'ppc:v1:index';
+const LIBRARY_KEY = 'ppc:v1:library';
 
 const PERCEPTION_MODES = Object.freeze(['normal', 'unrecognized', 'tactile']);
 const AWARE_MODES = Object.freeze(['inherit', 'normal']);
@@ -130,7 +131,7 @@ function resolveChatKey({ chaId, chatId, chatIndex } = {}) {
  * @param {string} key
  */
 function isStateKey(key) {
-  return typeof key === 'string' && key.startsWith(KEY_PREFIX) && key !== INDEX_KEY;
+  return typeof key === 'string' && key.startsWith(KEY_PREFIX) && key !== INDEX_KEY && key !== LIBRARY_KEY;
 }
 
 /**
@@ -748,10 +749,9 @@ async function clearAllData(storage = DEFAULT_STORAGE) {
       }
     }
   }
-  // Always ensure index key is cleaned up even if storage.keys() isn't implemented
-  const indexRaw = await adapter.getItem(INDEX_KEY);
-  if (indexRaw !== null && indexRaw !== undefined) {
-    toRemove.add(INDEX_KEY);
+  // Some hosts cannot enumerate keys.
+  for (const key of [INDEX_KEY, LIBRARY_KEY]) {
+    if (await adapter.getItem(key) != null) toRemove.add(key);
   }
 
   const removedKeys = Array.from(toRemove).sort();
@@ -779,7 +779,7 @@ function createStateStore(storage = createMemoryStorage()) {
   };
 }
 
-module.exports = { SCHEMA_VERSION, KEY_PREFIX, INDEX_KEY, PERCEPTION_MODES, AWARE_MODES, LIMITS, normalizeRuleCondition, createMemoryStorage, normalizeStorage, makeStateKey, resolveChatKey, isStateKey, createDefaultState, cloneState, validateState, migrateState, hashMessage, hasProcessedMessage, markMessageProcessed, hasActiveRules, loadState, saveState, deleteState, listStateKeys, clearAllData, createStateStore };
+module.exports = { SCHEMA_VERSION, KEY_PREFIX, INDEX_KEY, LIBRARY_KEY, PERCEPTION_MODES, AWARE_MODES, LIMITS, normalizeRuleCondition, createMemoryStorage, normalizeStorage, makeStateKey, resolveChatKey, isStateKey, createDefaultState, cloneState, validateState, migrateState, hashMessage, hasProcessedMessage, markMessageProcessed, hasActiveRules, loadState, saveState, deleteState, listStateKeys, clearAllData, createStateStore };
   },
   commands(module, exports, require, globalThis) {
 /**
@@ -2641,6 +2641,92 @@ function describeSummary(s) {
 
 module.exports = { EXPORT_TYPE, EXPORT_VERSION, PARTS, exportSettings, parseImport, applyImport, describeSummary };
   },
+  library(module, exports, require, globalThis) {
+const { LIBRARY_KEY, normalizeStorage } = require('./state.js');
+const { EXPORT_TYPE, EXPORT_VERSION, parseImport } = require('./transfer.js');
+
+const MAX_PRESETS = 50;
+const MAX_NAME = 60;
+
+function cleanName(value) {
+  const name = typeof value === 'string' ? value.trim() : '';
+  return name && [...name].length <= MAX_NAME ? name : '';
+}
+
+// Require a complete snapshot, even though pasted JSON can be partial.
+function snapshot(settings) {
+  const parsed = parseImport(JSON.stringify({ type: EXPORT_TYPE, v: EXPORT_VERSION, settings }));
+  const s = parsed.settings;
+  if (!s?.perception || !s.exemptions || !s.commonSense || !s.hypnosis) return null;
+  // The export envelope uses an empty string for unconditional rules.
+  for (const rule of s.commonSense) rule.condition ??= '';
+  return s;
+}
+
+async function loadLibrary(storage) {
+  const raw = await normalizeStorage(storage).getItem(LIBRARY_KEY);
+  const library = { v: 1, items: [] };
+  let data;
+  try { data = typeof raw === 'string' ? JSON.parse(raw) : raw; }
+  catch { return library; }
+  if (data?.v !== 1 || !Array.isArray(data.items)) return library;
+  for (const item of data.items) {
+    const name = cleanName(item?.name);
+    if (!name || typeof item.id !== 'string' || !item.id || !Number.isFinite(item.savedAt) ||
+        !Number.isFinite(new Date(item.savedAt).getTime())) continue;
+    const settings = snapshot(item.settings);
+    if (settings) library.items.push({ id: item.id, name, savedAt: item.savedAt, settings });
+  }
+  library.items.sort((a, b) => b.savedAt - a.savedAt);
+  library.items = library.items.filter((item, i, items) =>
+    items.findIndex(x => x.id === item.id || x.name === item.name) === i).slice(0, MAX_PRESETS);
+  return library;
+}
+
+async function write(storage, library) {
+  await normalizeStorage(storage).setItem(LIBRARY_KEY, JSON.stringify(library));
+  return library;
+}
+
+function checkedName(value) {
+  const name = cleanName(value);
+  if (!name) throw new RangeError('프리셋 이름은 1~60자로 입력해 줘.');
+  return name;
+}
+
+async function savePreset(storage, value, settings) {
+  const name = checkedName(value);
+  const copy = snapshot(settings);
+  if (!copy) throw new TypeError('프리셋 설정 형식 오류');
+  const library = await loadLibrary(storage);
+  const existing = library.items.find(item => item.name === name);
+  if (!existing && library.items.length >= MAX_PRESETS) throw new RangeError('프리셋은 50개까지 저장할 수 있어.');
+  const savedAt = Date.now();
+  const id = existing?.id ?? 'p-' + savedAt + '-' + Math.random().toString(36).slice(2);
+  library.items = library.items.filter(item => item.id !== id);
+  library.items.unshift({ id, name, savedAt, settings: copy });
+  await write(storage, library);
+  return { library, overwritten: !!existing };
+}
+
+async function deletePreset(storage, id) {
+  const library = await loadLibrary(storage);
+  library.items = library.items.filter(item => item.id !== id);
+  return write(storage, library);
+}
+
+async function renamePreset(storage, id, value) {
+  const name = checkedName(value);
+  const library = await loadLibrary(storage);
+  const item = library.items.find(x => x.id === id);
+  if (!item) throw new RangeError('프리셋을 찾지 못했어.');
+  if (library.items.some(x => x.id !== id && x.name === name)) throw new RangeError('이미 사용 중인 이름이야.');
+  item.name = name;
+  return write(storage, library);
+}
+
+module.exports = { MAX_PRESETS, MAX_NAME, loadLibrary, savePreset, deletePreset, renamePreset };
+  },
   ui(module, exports, require, globalThis) {
 'use strict';
 
@@ -2648,11 +2734,12 @@ const State = require('./state.js');
 const Commands = require('./commands.js');
 const Auto = require('./autocondition.js');
 const Transfer = require('./transfer.js');
+const Library = require('./library.js');
 require('./prompt.js');
 const { makeBeforeRequest, stripRulesBlockFromText } = globalThis.PpcPrompt;
 
 const modes = { normal: '정상', unrecognized: '인지 불가', tactile: '촉감만' };
-const VERSION = '1.5.1';
+const VERSION = '1.6.0';
 const title = '페르소나 인식·상식개변·최면 제어';
 
 async function config(R) {
@@ -2742,6 +2829,15 @@ function createAdapter(R) {
   return {
     ready: false,
     getConfig: () => config(R),
+    loadLibrary: () => enqueue(() => Library.loadLibrary(store.storage)),
+    savePreset: (ctx, name) => enqueue(async () => {
+      const { settings } = JSON.parse(Transfer.exportSettings(await read(ctx)));
+      return Library.savePreset(store.storage, name, settings);
+    }),
+    deletePreset: (id, name) => enqueue(async () => {
+      if (await R.alertConfirm('모든 채팅에서 공유하는 프리셋 “' + name + '”을 지울까? 적용한 채팅 설정은 남아.') !== true) return;
+      return Library.deletePreset(store.storage, id);
+    }),
     async getState(ctx) {
       const current = ctx ?? await context(R);
       await pending;
@@ -2922,7 +3018,7 @@ const styles = `
 .ppc .cond input[type=text] { min-height:36px; padding:6px 10px }
 .ppc .hint,.ppc output { color:var(--muted); font-size:.88rem }
 .ppc .entry { border-top:1px solid var(--line); margin-top:10px; padding-top:10px }
-.ppc button,.ppc input[type=text] { background:var(--surface); color:inherit; border:1px solid var(--line);
+.ppc button,.ppc select,.ppc input[type=text] { background:var(--surface); color:inherit; border:1px solid var(--line);
   border-radius:9px; padding:8px 12px; font:inherit; min-height:40px }
 .ppc input[type=text] { width:100% }
 .ppc input:is([type=radio],[type=checkbox]) { width:17px; height:17px; margin:0; flex:none }
@@ -2999,7 +3095,7 @@ function addForm(label, inputs, submit) {
   return el('div', 'row space add-row', ...inputs, add);
 }
 
-function renderControls(article, adapter, ctx, state, status) {
+async function renderControls(article, adapter, ctx, state, status) {
   const { maxExemptions, maxCommonSense, maxHypnosisTargets, maxSuggestionsPerTarget } = State.LIMITS;
   const ruleList = el('div');
   const targetList = el('div');
@@ -3195,19 +3291,19 @@ function renderControls(article, adapter, ctx, state, status) {
     if (ok) status('복사됨');
     else status('텍스트를 선택해 복사해 주세요', true);
   }
-  async function applyImport() {
-    const parsed = Transfer.parseImport(importBox.value);
+  async function applyImport(parsed, mode, presetName) {
     if (!parsed.ok) return status(parsed.error, true);
-    const parts = { ...importParts }, mode = importMode.value;
+    const parts = { ...importParts };
     if (!Object.keys(parsed.settings).some(p => parts[p === 'exemptions' ? 'perception' : p]))
-      return status('붙여넣은 설정에서 가져올 항목을 하나 이상 선택해 줘.', true);
+      return status('가져올 항목을 하나 이상 선택해 줘.', true);
     let summary;
     const ok = await save(s => {
       const result = Transfer.applyImport(s, parsed, { mode, parts });
       summary = result.summary;
       return result.state;
     }, refreshAll);
-    if (ok) status(Transfer.describeSummary(summary) + (parsed.warnings.length ? ' · ' + parsed.warnings.join(' ') : ''));
+    if (ok) status((presetName ? '불러옴: ' + presetName + ' · ' : '') +
+      Transfer.describeSummary(summary) + (parsed.warnings?.length ? ' · ' + parsed.warnings.join(' ') : ''));
   }
   const transferSection = (
     el('section', '', el('h2', '', '내보내기 / 가져오기 (다른 채팅으로 복사)'),
@@ -3216,7 +3312,58 @@ function renderControls(article, adapter, ctx, state, status) {
       el('div', 'row space', button('복사', copyExport, 'primary')),
       el('h2', 'space', '가져오기'), importBox, modeRow, partRow,
       el('p', 'hint space', '추가·병합은 중복을 건너뛰고 새 항목을 추가해. 인식 모드는 가져온 값으로 바뀌어. 덮어쓰기는 선택한 항목을 통째로 교체해. 빈 목록을 가져오면 기존 목록이 지워져.'),
-      el('div', 'row space', button('적용', applyImport, 'primary'))));
+      el('div', 'row space', button('적용', () => applyImport(Transfer.parseImport(importBox.value), importMode.value), 'primary'))));
+  const presetName = field('프리셋 이름', '프리셋 이름, 예: 학교 개변 세트');
+  const presetList = el('div');
+  const presetMode = el('select');
+  for (const [value, label] of [['overwrite', '덮어쓰기'], ['merge', '추가·병합']]) {
+    const option = el('option', '', label);
+    option.value = value;
+    presetMode.append(option);
+  }
+  function renderLibrary({ items }) {
+    presetList.replaceChildren();
+    if (!items.length) presetList.append(el('p', 'empty', '저장된 프리셋 없음'));
+    for (const item of items) {
+      const { name, settings: s } = item;
+      const date = new Date(item.savedAt);
+      const pad = n => String(n).padStart(2, '0');
+      const time = date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate()) +
+        ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes());
+      const info = '인식: ' + modes[s.perception] + ' · 상식 ' + s.commonSense.length +
+        ' · 최면 ' + s.hypnosis.length + ' · 조건 ' + s.commonSense.filter(r => r.condition).length;
+      presetList.append(el('div', 'entry',
+        el('div', 'row', el('strong', 'grow', name), el('span', 'hint', time)),
+        el('p', 'hint', info),
+        el('div', 'row', button('불러오기', () => applyImport({ ok: true, settings: s }, presetMode.value, name), 'primary'),
+          button('삭제', async () => {
+            try {
+              const library = await adapter.deletePreset(item.id, name);
+              if (library) {
+                renderLibrary(library);
+                status('삭제됨: ' + name);
+              }
+            } catch { status('프리셋을 삭제하지 못했어.', true); }
+          }, 'danger'))));
+    }
+  }
+  async function saveCurrent(name) {
+    try {
+      const { library, overwritten } = await adapter.savePreset(ctx, name);
+      renderLibrary(library);
+      status('저장됨: ' + name + (overwritten ? ' · 기존 프리셋을 덮어썼어.' : ''));
+      return true;
+    } catch (error) {
+      status(error instanceof RangeError ? error.message : '프리셋을 저장하지 못했어.', true);
+      return false;
+    }
+  }
+  const presets = el('section', '', el('h2', '', '저장된 설정 (프리셋)'),
+    addForm('현재 설정 저장', [presetName], saveCurrent),
+    el('p', 'hint space', '모든 채팅과 봇에서 공유해. 이름은 60자까지, 최대 50개야. 같은 이름으로 저장하면 기존 프리셋을 덮어써.'),
+    el('label', 'row space', '불러올 때', presetMode),
+    el('p', 'hint', '위 가져오기에서 체크한 항목만 적용해. 덮어쓸 때 빈 목록은 기존 항목을 모두 지워.'),
+    presetList);
   article.append(
     el('section', '', el('h2', '', '상식개변'),
       el('p', 'hint', '모두가 당연하게 여기는 사실이야. 조건을 적으면 모델이 장면 분위기·소품·맥락으로 조건에 맞는지 스스로 판단해 적용해. 조건 칸을 비우면 보조 모델이 상식 문장만 보고 조건을 자동으로 만들고(항상 적용되는 상식이면 비워 둠), 직접 쓰면 그대로 적용돼. 체크를 풀면 잠시 꺼져. 최대 ' + maxCommonSense + '개.'),
@@ -3226,7 +3373,9 @@ function renderControls(article, adapter, ctx, state, status) {
       el('p', 'hint', '대상별 암시가 상식보다 우선해. 최대 ' + maxHypnosisTargets + '명, 각 ' + maxSuggestionsPerTarget + '개.'),
       addForm('최면 추가', [field('대상 이름'), field('암시 (선택)', '암시 (선택) · 무엇을 하게 할지')],
         (target, suggestion) => apply({ type: 'hypno_add', target, suggestion }, renderTargets)), targetList),
-    transferSection);
+    transferSection, presets);
+  try { renderLibrary(await adapter.loadLibrary()); }
+  catch { presetList.append(el('p', 'warn', '프리셋 목록을 불러오지 못했어. 패널을 다시 열어 줘.')); }
 }
 
 function createPanel(R, adapter) {
@@ -3272,7 +3421,7 @@ function createPanel(R, adapter) {
         if (!cfg.enabled) info.append(el('p', 'warn', '현재 적용이 꺼져 있어. 설정에서 enabled를 true로 바꿔 줘.'));
         if (ctx.usedIndexFallback) info.append(el('p', 'warn', '채팅 ID가 없어 순번으로 저장해. 채팅 순서가 바뀌면 설정을 확인해 줘.'));
         article.append(info);
-        renderControls(article, adapter, ctx, state, status);
+        await renderControls(article, adapter, ctx, state, status);
       } else if (!adapter.ready) {
         status('DB 읽기와 요청 변경 권한을 허용한 뒤 플러그인을 다시 켜 줘. 지금은 명령이 적용되지 않아.', true);
       } else status('채팅을 선택한 다음 패널을 다시 열어 줘.');
@@ -3281,7 +3430,7 @@ function createPanel(R, adapter) {
     }
     if (token !== generation) return;
     async function reset(all) {
-      const scope = all ? '모든 채팅의' : '이 채팅의';
+      const scope = all ? '공유 프리셋과 모든 채팅의' : '이 채팅의';
       try {
         if (await R.alertConfirm(scope + ' 페르소나 제어 설정과 명령 처리 기록을 지울까? 채팅 원문은 남아.') !== true) return;
         if (token !== generation) return;
@@ -3295,7 +3444,7 @@ function createPanel(R, adapter) {
     if (ctx) actions.append(button('이 채팅 상태 초기화', () => reset(false)));
     actions.append(button('전체 데이터 삭제', () => reset(true), 'danger'));
     article.append(el('section', '', el('h2', '', '데이터 관리'),
-      el('p', 'hint', '이 플러그인의 설정과 명령 처리 기록만 지워져. 채팅 원문은 남아.'), actions));
+      el('p', 'hint', '전체 데이터 삭제는 공유 프리셋도 지워. 이 채팅만 초기화하면 프리셋은 남아. 채팅 원문은 유지돼.'), actions));
   }
   return { open, remove };
 }
