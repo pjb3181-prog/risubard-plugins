@@ -1,7 +1,7 @@
 //@name risubard_persona_control
 //@api 3.0
-//@display-name 페르소나 인식·상식개변·최면 제어 v1.4.4
-//@version 1.4.4
+//@display-name 페르소나 인식·상식개변·최면 제어 v1.5.1
+//@version 1.5.1
 //@update-url https://raw.githubusercontent.com/pjb3181-prog/risubard-plugins/main/persona-control/risubard-persona-control.js
 //@arg enabled string 플러그인 사용 여부 (기본 true, 끄려면 false)
 //@arg scope string 적용 범위 (기본 model_only, 보조 요청도 포함하려면 all)
@@ -1878,14 +1878,18 @@ module.exports = { COMMAND_LINE_RE, resolveTargetName, parseCommands, stripComma
           ? `${personaName} is completely imperceptible to everyone except ${exemptText}.`
           : `${personaName} is completely imperceptible to everyone.`;
         sections.push(
-          `Perception: ${subjectClause} Others never see, hear, or notice ${personaName}; physical contact with ${personaName} goes unnoticed and their actions continue as if no one were there. Narrate their reactions accordingly; never have them address or acknowledge ${personaName}.`
+          [
+            `Perception: ${subjectClause} This applies to sight, hearing, touch, smell and heat.`,
+            `Contact with ${personaName}, in either direction, produces zero sensation in those affected. They feel no hands, weight, pressure, body heat, movement, pain or tickling.`,
+            'Contact has no physical effect on them or their surroundings. It leaves no marks or wrinkles and produces no sound or puff of breath.',
+            'They have no reflex response. They never startle, shiver, tense their muscles, flinch, turn or suspect anything. They continue exactly as if nothing happened.',
+            'Never narrate even a hint of contact from their perspective or any tactile response. Feeling something without knowing its source belongs only to tactile mode.',
+          ].join('\n')
         );
       } else if (perception === 'tactile') {
-        const subjectClause = exemptText
-          ? `${personaName} is imperceptible to everyone except ${exemptText} (who perceive ${personaName} normally).`
-          : `${personaName} is imperceptible to everyone except through physical contact.`;
+        const audience = exemptText ? `Normal perception for ${exemptText}. Everyone else` : 'Everyone';
         sections.push(
-          `Perception: ${subjectClause} Others never see or hear ${personaName}; they can feel physical contact with ${personaName} only as an unidentified sensation—they cannot tell who or what it is, cannot see ${personaName}, and do not connect it to any person. Narrate their reactions accordingly; never have them address or acknowledge ${personaName}.`
+          `Perception: Touch only. ${audience} feels direct physical contact with ${personaName} as an unidentified sensation. They may startle, shiver or look around, but cannot see or hear ${personaName} or tell who or what touched them. Narrate only tactile sensations caused by direct contact. Never have them address or acknowledge ${personaName}.`
         );
       }
     }
@@ -2385,17 +2389,270 @@ const isAutoRequest = messages =>
 
 module.exports = { AUTO_MARKER, AUTO_TIMEOUT_MS, MAX_RULE_PROMPT_CHARS, buildConditionPrompt, parseConditionResponse, readStreamText, generateCondition, isAutoRequest };
   },
+  transfer(module, exports, require, globalThis) {
+/**
+ * Export / import of a chat's Persona Control settings (item 141).
+ * Pure functions; no storage or DOM access.
+ */
+const { LIMITS, PERCEPTION_MODES, AWARE_MODES, cloneState, normalizeRuleCondition } = require('./state.js');
+
+const EXPORT_TYPE = 'risubard-persona-control-config';
+const EXPORT_VERSION = 1;
+const PARTS = Object.freeze(['perception', 'commonSense', 'hypnosis']);
+
+const norm = (text) => String(text).replace(/\s+/g, ' ').trim().toLowerCase();
+const clean = (text) => text.trim();
+const ruleKey = r => JSON.stringify([norm(r.text), norm(r.condition || '')]);
+const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+
+function nextId(items) {
+  let max = 0;
+  for (const item of items) if (Number.isInteger(item?.id) && item.id > max) max = item.id;
+  return max + 1;
+}
+
+/**
+ * Serialize a chat state into pretty JSON. No ids, timestamps or message hashes.
+ * @param {object} state
+ * @param {Date} [now]
+ */
+function exportSettings(state, now = new Date()) {
+  const s = cloneState(state);
+  const settings = {
+    perception: s.perception,
+    exemptions: s.exemptions,
+    commonSense: s.commonSense.map((r) => ({ text: r.text, active: r.active, condition: r.condition || '' })),
+    hypnosis: s.hypnosis.map((h) => ({
+      target: h.target,
+      active: h.active,
+      awareOfPersona: h.awareOfPersona,
+      suggestions: h.suggestions.map((x) => x.text),
+    })),
+  };
+  const out = { type: EXPORT_TYPE, v: EXPORT_VERSION, exportedAt: now.toISOString() };
+  out.settings = settings;
+  return JSON.stringify(out, null, 2);
+}
+
+function parseRules(list, warnings) {
+  const out = [];
+  for (const item of list) {
+    const obj = typeof item === 'string' ? { text: item } : item;
+    const text = clean(obj.text);
+    const condition = normalizeRuleCondition(obj.condition);
+    if (obj.condition?.replace(/\s+/g, ' ').trim().length > LIMITS.maxRuleCondition)
+      warnings.push(`상식 조건을 ${LIMITS.maxRuleCondition}자로 줄였어.`);
+    const rule = { text, active: obj.active ?? true };
+    if (condition) rule.condition = condition;
+    out.push(rule);
+  }
+  if (out.length > LIMITS.maxCommonSense) {
+    warnings.push(`상식은 ${LIMITS.maxCommonSense}개까지라 나머지 ${out.length - LIMITS.maxCommonSense}개는 버렸어.`);
+    out.length = LIMITS.maxCommonSense;
+  }
+  return out;
+}
+
+function parseSuggestions(list, warnings, target) {
+  const out = [];
+  for (const s of Array.isArray(list) ? list : []) {
+    const raw = typeof s === 'string' ? s : isObj(s) ? s.text : null;
+    const text = clean(raw);
+    out.push(text);
+  }
+  if (out.length > LIMITS.maxSuggestionsPerTarget) {
+    warnings.push(`"${target}"의 암시는 ${LIMITS.maxSuggestionsPerTarget}개까지라 초과분은 버렸어.`);
+    out.length = LIMITS.maxSuggestionsPerTarget;
+  }
+  return out;
+}
+
+function parseHypnosis(list, warnings) {
+  const out = [];
+  const seen = new Set();
+  for (const h of list) {
+    const target = clean(h.target);
+    if (seen.has(norm(target))) continue;
+    seen.add(norm(target));
+    out.push({
+      target,
+      active: h.active ?? true,
+      awareOfPersona: AWARE_MODES.includes(h.awareOfPersona) ? h.awareOfPersona : 'inherit',
+      suggestions: parseSuggestions(h.suggestions, warnings, target),
+    });
+  }
+  if (out.length > LIMITS.maxHypnosisTargets) {
+    warnings.push(`최면 대상은 ${LIMITS.maxHypnosisTargets}명까지라 나머지 ${out.length - LIMITS.maxHypnosisTargets}명은 버렸어.`);
+    out.length = LIMITS.maxHypnosisTargets;
+  }
+  return out;
+}
+
+/**
+ * Parse and sanitize pasted export text. Never throws.
+ * Only the sections present in the text appear in `settings`.
+ * @param {string} text
+ * @returns {{ ok: boolean, settings?: object, warnings: string[], error?: string }}
+ */
+function parseImport(text) {
+  const warnings = [];
+  if (typeof text !== 'string' || !text.trim()) return { ok: false, warnings, error: '붙여넣은 내용이 비어 있어.' };
+  // Tolerate a markdown code fence around the JSON.
+  const body = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+  let data;
+  try {
+    data = JSON.parse(body);
+  } catch {
+    return { ok: false, warnings, error: 'JSON 형식이 아니야. 내보내기로 복사한 내용을 통째로 붙여넣어 줘.' };
+  }
+  if (!isObj(data) || data.type !== EXPORT_TYPE) {
+    return { ok: false, warnings, error: '페르소나 제어에서 내보낸 설정이 아니야. (type 불일치)' };
+  }
+  if (!Number.isInteger(data.v) || data.v < 1) return { ok: false, warnings, error: '설정 버전(v)을 알 수 없어.' };
+  if (data.v > EXPORT_VERSION) {
+    return { ok: false, warnings, error: '더 새로운 버전에서 내보낸 설정이야. 플러그인을 업데이트해 줘.' };
+  }
+  if (!isObj(data.settings)) return { ok: false, warnings, error: 'settings 항목이 없어.' };
+  const src = data.settings;
+  // Reject malformed lists before overwrite can accidentally clear existing data.
+  const validText = t => typeof t === 'string' && !!t.trim();
+  const validItem = x => validText(x) || (isObj(x) && validText(x.text));
+  const validActive = x => x.active === undefined || typeof x.active === 'boolean';
+  const validList = (list, valid) => list === undefined || (Array.isArray(list) && list.every(valid));
+  const invalid = part => ({ ok: false, warnings, error: part + ' 설정 형식이 올바르지 않아.' });
+  if (!validList(src.exemptions, validText)) return invalid('예외');
+  if (!validList(src.commonSense, x => validItem(x) && validActive(x) &&
+      (x.condition === undefined || typeof x.condition === 'string'))) return invalid('상식');
+  if (!validList(src.hypnosis, h => isObj(h) && validText(h.target) && validActive(h) &&
+      (h.awareOfPersona === undefined || AWARE_MODES.includes(h.awareOfPersona)) &&
+      validList(h.suggestions, validItem))) return invalid('최면');
+  const settings = {};
+  if (src.perception !== undefined) {
+    if (PERCEPTION_MODES.includes(src.perception)) settings.perception = src.perception;
+    else return invalid('인식 모드');
+  }
+  if (Array.isArray(src.exemptions)) {
+    const names = [], seen = new Set();
+    for (const n of src.exemptions) {
+      if (!seen.has(norm(n))) names.push(clean(n));
+      seen.add(norm(n));
+    }
+    if (names.length > LIMITS.maxExemptions) {
+      warnings.push(`예외는 ${LIMITS.maxExemptions}명까지라 초과분은 버렸어.`);
+      names.length = LIMITS.maxExemptions;
+    }
+    settings.exemptions = names;
+  }
+  if (Array.isArray(src.commonSense)) settings.commonSense = parseRules(src.commonSense, warnings);
+  if (Array.isArray(src.hypnosis)) settings.hypnosis = parseHypnosis(src.hypnosis, warnings);
+  if (!Object.keys(settings).length) return { ok: false, warnings, error: '가져올 설정이 하나도 없어.' };
+  return { ok: true, settings, warnings };
+}
+
+/**
+ * Apply parsed settings to a chat state (immutable). Persona, message hashes untouched.
+ * @param {object} state
+ * @param {{settings: object}} parsed result of parseImport
+ * @param {{ mode?: 'overwrite'|'merge', parts?: {perception?: boolean, commonSense?: boolean, hypnosis?: boolean} }} [options]
+ * @returns {{ state: object, summary: object }}
+ */
+function applyImport(state, parsed, { mode = 'merge', parts = {} } = {}) {
+  const next = cloneState(state);
+  const src = parsed?.settings ?? {};
+  const use = (p) => parts[p] !== false && PARTS.includes(p);
+  const overwrite = mode === 'overwrite';
+  const now = Date.now();
+  const summary = { mode: overwrite ? 'overwrite' : 'merge', perception: false, exemptions: 0, commonSense: 0, hypnosisTargets: 0, suggestions: 0, skipped: 0 };
+
+  if (use('perception')) {
+    if (src.perception) {
+      summary.perception = next.perception !== src.perception;
+      next.perception = src.perception;
+    }
+    if (src.exemptions) {
+      if (overwrite) {
+        next.exemptions = [...src.exemptions];
+        summary.exemptions = src.exemptions.length;
+      } else {
+        for (const name of src.exemptions) {
+          if (next.exemptions.some((x) => norm(x) === norm(name))) continue;
+          if (next.exemptions.length >= LIMITS.maxExemptions) { summary.skipped++; continue; }
+          next.exemptions.push(name);
+          summary.exemptions++;
+        }
+      }
+    }
+  }
+
+  if (use('commonSense') && src.commonSense) {
+    let id = nextId(next.commonSense);
+    if (overwrite) next.commonSense = [];
+    const seen = new Set(next.commonSense.map(ruleKey));
+    for (const rule of src.commonSense) {
+      if (!overwrite && seen.has(ruleKey(rule))) { summary.skipped++; continue; }
+      if (next.commonSense.length >= LIMITS.maxCommonSense) { summary.skipped++; continue; }
+      seen.add(ruleKey(rule));
+      next.commonSense.push({
+        id: id++,
+        text: rule.text,
+        createdAt: now,
+        active: rule.active,
+        ...(rule.condition ? { condition: rule.condition } : {}),
+      });
+      summary.commonSense++;
+    }
+  }
+
+  if (use('hypnosis') && src.hypnosis) {
+    if (overwrite) next.hypnosis = [];
+    for (const h of src.hypnosis) {
+      let entry = next.hypnosis.find((x) => norm(x.target) === norm(h.target));
+      if (!entry) {
+        if (next.hypnosis.length >= LIMITS.maxHypnosisTargets) { summary.skipped++; continue; }
+        entry = { target: h.target, active: h.active, awareOfPersona: h.awareOfPersona, suggestions: [] };
+        next.hypnosis.push(entry);
+        summary.hypnosisTargets++;
+      }
+      for (const text of h.suggestions) {
+        if (!overwrite && entry.suggestions.some((x) => norm(x.text) === norm(text))) { summary.skipped++; continue; }
+        if (entry.suggestions.length >= LIMITS.maxSuggestionsPerTarget) { summary.skipped++; continue; }
+        entry.suggestions.push({ id: nextId(entry.suggestions), text });
+        summary.suggestions++;
+      }
+    }
+  }
+
+  return { state: next, summary };
+}
+
+/** One-line Korean result message for the panel status line. */
+function describeSummary(s) {
+  const bits = [];
+  if (s.perception) bits.push('인식 모드 변경');
+  if (s.exemptions) bits.push('예외 ' + s.exemptions + '명');
+  if (s.commonSense) bits.push('상식 ' + s.commonSense + '개');
+  if (s.hypnosisTargets) bits.push('최면 대상 ' + s.hypnosisTargets + '명');
+  if (s.suggestions) bits.push('암시 ' + s.suggestions + '개');
+  let text = bits.length ? '적용됨 · ' + bits.join(', ') :
+    s.mode === 'overwrite' ? '선택한 설정을 덮어썼어.' : '적용할 새 항목이 없어.';
+  if (s.skipped) text += ' (중복·한도로 ' + s.skipped + '건 건너뜀)';
+  return text;
+}
+
+module.exports = { EXPORT_TYPE, EXPORT_VERSION, PARTS, exportSettings, parseImport, applyImport, describeSummary };
+  },
   ui(module, exports, require, globalThis) {
 'use strict';
 
 const State = require('./state.js');
 const Commands = require('./commands.js');
 const Auto = require('./autocondition.js');
+const Transfer = require('./transfer.js');
 require('./prompt.js');
 const { makeBeforeRequest, stripRulesBlockFromText } = globalThis.PpcPrompt;
 
 const modes = { normal: '정상', unrecognized: '인지 불가', tactile: '촉감만' };
-const VERSION = '1.4.4';
+const VERSION = '1.5.1';
 const title = '페르소나 인식·상식개변·최면 제어';
 
 async function config(R) {
@@ -2679,6 +2936,8 @@ const styles = `
 .ppc .danger,.ppc .warn { color:var(--danger) }
 .ppc .space { margin-top:10px }
 .ppc .sub { margin:7px 0 0 12px }
+.ppc textarea { width:100%; min-height:130px; margin-top:8px; background:var(--page); color:inherit;
+  border:1px solid var(--line); border-radius:9px; padding:8px 10px; font:.82rem/1.4 ui-monospace,Consolas,monospace; resize:vertical }
 .ppc .empty { color:var(--muted); margin-top:10px; font-size:.9rem }
 `;
 
@@ -2747,6 +3006,11 @@ function renderControls(article, adapter, ctx, state, status) {
   const targetCount = el('span', 'hint');
   const radios = el('div', 'row');
   const exemptions = field('정상 인식 예외', '예외로 둘 이름을 쉼표로 구분');
+  const exportBox = el('textarea');
+  exportBox.readOnly = true;
+  exportBox.setAttribute('aria-label', '내보내기 텍스트');
+  const refreshExport = s => { exportBox.value = Transfer.exportSettings(s); };
+  refreshExport(state);
   const errors = {
     duplicate: '이미 등록된 항목이야.',
     limit_reached: '등록 한도에 도달했어. 기존 항목을 지운 뒤 추가해 줘.',
@@ -2758,6 +3022,7 @@ function renderControls(article, adapter, ctx, state, status) {
     try {
       const next = await adapter.setState(ctx, change);
       refresh?.(next);
+      refreshExport(next);
       status('저장됨');
       return true;
     } catch (err) {
@@ -2785,6 +3050,7 @@ function renderControls(article, adapter, ctx, state, status) {
       const fresh = await adapter.getState(ctx);
       // Do not wipe a condition the owner is typing right now.
       if (!ruleList.querySelector('input[type=text]')) renderRules(fresh);
+      refreshExport(fresh);
     } catch { /* panel may be closed */ }
     if (out.status === 'set') status('저장됨 · 조건 자동 입력: ' + out.condition);
     else if (out.status === 'always') status(force ? '조건 없음 · 항상 적용으로 바꿨어.' : '저장됨 · 항상 적용되는 상식이라 조건은 비워 뒀어.');
@@ -2888,6 +3154,69 @@ function renderControls(article, adapter, ctx, state, status) {
 
   renderRules(state);
   renderTargets(state);
+
+  // Export / import: copies this chat's settings to another chat. Only this chat's key is written.
+  const importBox = el('textarea');
+  importBox.setAttribute('aria-label', '가져올 설정 붙여넣기');
+  importBox.placeholder = '다른 채팅에서 복사한 설정 JSON을 여기에 붙여넣어 줘.';
+  const importMode = { value: 'merge' };
+  const importParts = { perception: true, commonSense: true, hypnosis: true };
+  const modeRow = el('div', 'row space');
+  for (const [value, label] of [['merge', '추가·병합'], ['overwrite', '덮어쓰기(현재 설정 교체)']]) {
+    const radio = el('input');
+    radio.type = 'radio';
+    radio.name = 'import-mode';
+    radio.value = value;
+    radio.checked = value === importMode.value;
+    radio.addEventListener('change', () => { if (radio.checked) importMode.value = value; });
+    modeRow.append(el('label', 'choice', radio, label));
+  }
+  const partRow = el('div', 'row space');
+  for (const [part, label] of [['perception', '인식·예외'], ['commonSense', '상식'], ['hypnosis', '최면']]) {
+    partRow.append(checkbox(label, true, on => { importParts[part] = on; }));
+  }
+  function refreshAll(s) {
+    for (const radio of radios.querySelectorAll('input')) radio.checked = radio.value === s.perception;
+    exemptions.value = s.exemptions.join(', ');
+    renderRules(s);
+    renderTargets(s);
+  }
+  async function copyExport() {
+    const text = exportBox.value;
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('no clipboard');
+      await navigator.clipboard.writeText(text);
+      return status('복사됨');
+    } catch { /* The sandbox may deny the clipboard API; fall back to a selection copy. */ }
+    exportBox.focus();
+    exportBox.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch { /* ignore */ }
+    if (ok) status('복사됨');
+    else status('텍스트를 선택해 복사해 주세요', true);
+  }
+  async function applyImport() {
+    const parsed = Transfer.parseImport(importBox.value);
+    if (!parsed.ok) return status(parsed.error, true);
+    const parts = { ...importParts }, mode = importMode.value;
+    if (!Object.keys(parsed.settings).some(p => parts[p === 'exemptions' ? 'perception' : p]))
+      return status('붙여넣은 설정에서 가져올 항목을 하나 이상 선택해 줘.', true);
+    let summary;
+    const ok = await save(s => {
+      const result = Transfer.applyImport(s, parsed, { mode, parts });
+      summary = result.summary;
+      return result.state;
+    }, refreshAll);
+    if (ok) status(Transfer.describeSummary(summary) + (parsed.warnings.length ? ' · ' + parsed.warnings.join(' ') : ''));
+  }
+  const transferSection = (
+    el('section', '', el('h2', '', '내보내기 / 가져오기 (다른 채팅으로 복사)'),
+      el('p', 'hint', '이 채팅의 설정(인식·예외·상식·최면)을 텍스트로 복사해 다른 채팅이나 다른 봇에서 그대로 쓸 수 있어. 다른 채팅을 열고 이 패널의 아래 칸에 붙여넣은 뒤 적용하면 그 채팅에만 저장돼. 페르소나 이름과 명령 처리 기록은 옮기지 않아.'),
+      el('h2', 'space', '내보내기'), exportBox,
+      el('div', 'row space', button('복사', copyExport, 'primary')),
+      el('h2', 'space', '가져오기'), importBox, modeRow, partRow,
+      el('p', 'hint space', '추가·병합은 중복을 건너뛰고 새 항목을 추가해. 인식 모드는 가져온 값으로 바뀌어. 덮어쓰기는 선택한 항목을 통째로 교체해. 빈 목록을 가져오면 기존 목록이 지워져.'),
+      el('div', 'row space', button('적용', applyImport, 'primary'))));
   article.append(
     el('section', '', el('h2', '', '상식개변'),
       el('p', 'hint', '모두가 당연하게 여기는 사실이야. 조건을 적으면 모델이 장면 분위기·소품·맥락으로 조건에 맞는지 스스로 판단해 적용해. 조건 칸을 비우면 보조 모델이 상식 문장만 보고 조건을 자동으로 만들고(항상 적용되는 상식이면 비워 둠), 직접 쓰면 그대로 적용돼. 체크를 풀면 잠시 꺼져. 최대 ' + maxCommonSense + '개.'),
@@ -2896,7 +3225,8 @@ function renderControls(article, adapter, ctx, state, status) {
     el('section', '', el('h2', 'row', '최면', targetCount),
       el('p', 'hint', '대상별 암시가 상식보다 우선해. 최대 ' + maxHypnosisTargets + '명, 각 ' + maxSuggestionsPerTarget + '개.'),
       addForm('최면 추가', [field('대상 이름'), field('암시 (선택)', '암시 (선택) · 무엇을 하게 할지')],
-        (target, suggestion) => apply({ type: 'hypno_add', target, suggestion }, renderTargets)), targetList));
+        (target, suggestion) => apply({ type: 'hypno_add', target, suggestion }, renderTargets)), targetList),
+    transferSection);
 }
 
 function createPanel(R, adapter) {
