@@ -1,7 +1,7 @@
 //@name risubard_persona_control
 //@api 3.0
-//@display-name 페르소나 인식·상식개변·최면 제어 v1.4.2
-//@version 1.4.2
+//@display-name 페르소나 인식·상식개변·최면 제어 v1.4.3
+//@version 1.4.3
 //@update-url https://raw.githubusercontent.com/pjb3181-prog/risubard-plugins/main/persona-control/risubard-persona-control.js
 //@arg enabled string 플러그인 사용 여부 (기본 true, 끄려면 false)
 //@arg scope string 적용 범위 (기본 model_only, 보조 요청도 포함하려면 all)
@@ -2272,6 +2272,13 @@ function chunkText(v) {
 }
 
 const isStreamLike = v => !!v && typeof v === 'object' && typeof v.getReader === 'function';
+const isAsyncIterable = v => !!v && typeof v === 'object' && typeof v[Symbol.asyncIterator] === 'function';
+
+function mergePiece(text, piece) {
+  if (!piece) return text;
+  // RisuBard streams cumulative text; fall back to appending for delta-like chunks.
+  return (!text || piece.startsWith(text) || piece.length >= text.length) ? piece : text + piece;
+}
 
 /** Reads a stream of cumulative ({0: text}) or delta chunks into final text. */
 async function readStreamText(stream, state = {}) {
@@ -2281,22 +2288,49 @@ async function readStreamText(stream, state = {}) {
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
-    const piece = chunkText(value);
-    if (!piece) continue;
-    // RisuBard streams cumulative text; fall back to appending for delta-like chunks.
-    text = (!text || piece.startsWith(text) || piece.length >= text.length) ? piece : text + piece;
+    if (state.firstChunk === undefined) state.firstChunk = value;
+    text = mergePiece(text, chunkText(value));
   }
   return text;
 }
 
-/** Extracts text from any runLLMModel result shape; '' when none. */
-async function resultToText(res, state) {
-  const r = res?.result;
-  if (typeof r === 'string') return r;
-  if (isStreamLike(r)) return readStreamText(r, state);
-  return chunkText(r);
+async function readIterableText(iter, state) {
+  let text = '';
+  for await (const value of iter) {
+    if (state.firstChunk === undefined) state.firstChunk = value;
+    text = mergePiece(text, chunkText(value));
+  }
+  return text;
 }
 
+/** Reads any known container shape (stream, async iterable, Response-like, array, string, chunk). */
+async function readAny(v, state, depth = 0) {
+  if (v && typeof v.then === 'function' && depth < 3) v = await v;
+  if (typeof v === 'string') return v;
+  if (isStreamLike(v)) return readStreamText(v, state);
+  if (isAsyncIterable(v)) return readIterableText(v, state);
+  if (v && typeof v === 'object' && depth < 3) {
+    if (Array.isArray(v)) return v.reduce((t, x) => mergePiece(t, chunkText(x)), '');
+    if (v.body && (isStreamLike(v.body) || isAsyncIterable(v.body))) return readAny(v.body, state, depth + 1);
+    if (v.result && typeof v.result === 'object') return readAny(v.result, state, depth + 1);
+    if (typeof v.text === 'function') { const t = await v.text(); return typeof t === 'string' ? t : ''; }
+  }
+  return chunkText(v);
+}
+
+/** Extracts text from any runLLMModel result shape; '' when none. */
+async function resultToText(res, state) {
+  if (typeof res === 'string') return res;
+  if (isStreamLike(res) || isAsyncIterable(res)) return readAny(res, state);
+  return readAny(res?.result, state);
+}
+
+function describeResult(res, state) {
+  let first = '';
+  try { first = state.firstChunk === undefined ? '' : JSON.stringify(state.firstChunk)?.slice(0, 80) ?? ''; } catch { /* ignore */ }
+  const kind = res === null || res === undefined ? String(res) : typeof res;
+  return `type=${res?.type} result=${typeof res?.result} res=${kind}${first ? ' first=' + first : ''}`;
+}
 /**
  * @returns {Promise<{ status: 'set'|'always'|'failed', condition: string, reason?: string }>}
  */
@@ -2311,11 +2345,15 @@ async function generateCondition(R, ruleText, { timeoutMs = AUTO_TIMEOUT_MS, sig
         mode: 'otherAx',
         allowPlugins: true, // sub model may be a plugin model (pluginmodel:::); blocked otherwise
       });
-      if (!res || res.type === 'fail') {
-        return { failed: typeof res?.result === 'string' ? res.result.slice(0, 160) : 'empty response' };
+      if (!res) return { failed: 'empty response (no result)' };
+      if (res.type === 'fail') {
+        if (typeof res.result === 'string' && res.result.trim()) return { failed: res.result.slice(0, 160) };
+        let t = '';
+        try { t = await resultToText(res, state); } catch { /* ignore */ }
+        return t && t.trim() ? { text: t } : { failed: 'fail: ' + describeResult(res, state) };
       }
       const text = await resultToText(res, state);
-      return text && text.trim() ? { text } : { failed: 'empty response' };
+      return text && text.trim() ? { text } : { failed: 'empty response: ' + describeResult(res, state) };
     })();
     work.catch(() => {});
     const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), timeoutMs); });
@@ -2354,7 +2392,7 @@ require('./prompt.js');
 const { makeBeforeRequest, stripRulesBlockFromText } = globalThis.PpcPrompt;
 
 const modes = { normal: '정상', unrecognized: '인지 불가', tactile: '촉감만' };
-const VERSION = '1.4.2';
+const VERSION = '1.4.3';
 const title = '페르소나 인식·상식개변·최면 제어';
 
 async function config(R) {
