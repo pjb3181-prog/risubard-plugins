@@ -1,7 +1,7 @@
 //@name risubard_persona_control
 //@api 3.0
-//@display-name 페르소나 인식·상식개변·최면 제어 v1.4.3
-//@version 1.4.3
+//@display-name 페르소나 인식·상식개변·최면 제어 v1.4.4
+//@version 1.4.4
 //@update-url https://raw.githubusercontent.com/pjb3181-prog/risubard-plugins/main/persona-control/risubard-persona-control.js
 //@arg enabled string 플러그인 사용 여부 (기본 true, 끄려면 false)
 //@arg scope string 적용 범위 (기본 model_only, 보조 요청도 포함하려면 all)
@@ -2253,7 +2253,10 @@ function buildConditionPrompt(ruleText) {
 /** Returns a condition string, or '' when the rule should always apply. */
 function parseConditionResponse(raw) {
   if (typeof raw !== 'string') return '';
-  let line = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').split(/\r?\n/).map(s => s.trim()).find(Boolean) ?? '';
+  let line = raw
+    .replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, '')
+    .replace(/<thoughts?>[\s\S]*?<\/thoughts?>/gi, '')
+    .split(/\r?\n/).map(s => s.trim()).find(Boolean) ?? '';
   line = line.replace(/^(?:조건|condition)\s*[:：]\s*/i, '')
     .replace(/^[-*•\d.)\s]+(?=\S)/, '')
     .replace(/^[\s"'“”‘’「」『』`]+|[\s"'“”‘’「」『』`]+$/g, '');
@@ -2392,7 +2395,7 @@ require('./prompt.js');
 const { makeBeforeRequest, stripRulesBlockFromText } = globalThis.PpcPrompt;
 
 const modes = { normal: '정상', unrecognized: '인지 불가', tactile: '촉감만' };
-const VERSION = '1.4.3';
+const VERSION = '1.4.4';
 const title = '페르소나 인식·상식개변·최면 제어';
 
 async function config(R) {
