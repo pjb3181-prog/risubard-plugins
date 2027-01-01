@@ -1,7 +1,7 @@
 //@name risubard_persona_control
 //@api 3.0
-//@display-name 페르소나 인식·상식개변·최면 제어 v1.4.1
-//@version 1.4.1
+//@display-name 페르소나 인식·상식개변·최면 제어 v1.4.2
+//@version 1.4.2
 //@update-url https://raw.githubusercontent.com/pjb3181-prog/risubard-plugins/main/persona-control/risubard-persona-control.js
 //@arg enabled string 플러그인 사용 여부 (기본 true, 끄려면 false)
 //@arg scope string 적용 범위 (기본 model_only, 보조 요청도 포함하려면 all)
@@ -2261,39 +2261,88 @@ function parseConditionResponse(raw) {
   return normalizeRuleCondition(line.slice(0, LIMITS.maxRuleCondition));
 }
 
+function chunkText(v) {
+  if (typeof v === 'string') return v;
+  if (!v || typeof v !== 'object') return '';
+  if (typeof v[0] === 'string') return v[0];
+  if (typeof v.content === 'string') return v.content;
+  if (typeof v.result === 'string') return v.result;
+  if (typeof v.text === 'string') return v.text;
+  return '';
+}
+
+const isStreamLike = v => !!v && typeof v === 'object' && typeof v.getReader === 'function';
+
+/** Reads a stream of cumulative ({0: text}) or delta chunks into final text. */
+async function readStreamText(stream, state = {}) {
+  const reader = stream.getReader();
+  state.reader = reader;
+  let text = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const piece = chunkText(value);
+    if (!piece) continue;
+    // RisuBard streams cumulative text; fall back to appending for delta-like chunks.
+    text = (!text || piece.startsWith(text) || piece.length >= text.length) ? piece : text + piece;
+  }
+  return text;
+}
+
+/** Extracts text from any runLLMModel result shape; '' when none. */
+async function resultToText(res, state) {
+  const r = res?.result;
+  if (typeof r === 'string') return r;
+  if (isStreamLike(r)) return readStreamText(r, state);
+  return chunkText(r);
+}
+
 /**
  * @returns {Promise<{ status: 'set'|'always'|'failed', condition: string, reason?: string }>}
  */
-async function generateCondition(R, ruleText, { timeoutMs = AUTO_TIMEOUT_MS } = {}) {
+async function generateCondition(R, ruleText, { timeoutMs = AUTO_TIMEOUT_MS, signal } = {}) {
   if (typeof R?.runLLMModel !== 'function') return { status: 'failed', condition: '', reason: 'unavailable' };
   let timer;
+  const state = {};
   try {
-    const call = Promise.resolve(R.runLLMModel({
-      messages: [{ role: 'user', content: buildConditionPrompt(ruleText) }],
-      mode: 'otherAx',
-      allowPlugins: true, // sub model may be a plugin model (pluginmodel:::); blocked otherwise
-    }));
+    const work = (async () => {
+      const res = await R.runLLMModel({
+        messages: [{ role: 'user', content: buildConditionPrompt(ruleText) }],
+        mode: 'otherAx',
+        allowPlugins: true, // sub model may be a plugin model (pluginmodel:::); blocked otherwise
+      });
+      if (!res || res.type === 'fail') {
+        return { failed: typeof res?.result === 'string' ? res.result.slice(0, 160) : 'empty response' };
+      }
+      const text = await resultToText(res, state);
+      return text && text.trim() ? { text } : { failed: 'empty response' };
+    })();
+    work.catch(() => {});
     const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), timeoutMs); });
-    const res = await Promise.race([call, timeout]);
-    if (!res || res.type === 'fail' || typeof res.result !== 'string') {
-      const detail = res && typeof res.result === 'string' ? res.result.slice(0, 160) : 'empty response';
-      console.warn('[PPC] auto condition failed:', detail);
-      return { status: 'failed', condition: '', reason: detail };
+    const aborted = new Promise((_, reject) => {
+      if (!signal) return;
+      if (signal.aborted) reject(new Error('aborted'));
+      else signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+    });
+    const out = await Promise.race([work, timeout, aborted]);
+    if (out.failed) {
+      console.warn('[PPC] auto condition failed:', out.failed);
+      return { status: 'failed', condition: '', reason: out.failed };
     }
-    const condition = parseConditionResponse(res.result);
+    const condition = parseConditionResponse(out.text);
     return condition ? { status: 'set', condition } : { status: 'always', condition: '' };
   } catch (err) {
+    try { state.reader?.cancel?.().catch?.(() => {}); } catch { /* ignore */ }
     console.warn('[PPC] auto condition error:', err);
     return { status: 'failed', condition: '', reason: err?.message === 'timeout' ? 'timeout' : String(err?.message || err).slice(0, 160) };
   } finally {
     clearTimeout(timer);
   }
 }
-
 const isAutoRequest = messages =>
   Array.isArray(messages) && messages.some(m => typeof m?.content === 'string' && m.content.includes(AUTO_MARKER));
 
-module.exports = { AUTO_MARKER, AUTO_TIMEOUT_MS, MAX_RULE_PROMPT_CHARS, buildConditionPrompt, parseConditionResponse, generateCondition, isAutoRequest };
+module.exports = { AUTO_MARKER, AUTO_TIMEOUT_MS, MAX_RULE_PROMPT_CHARS, buildConditionPrompt, parseConditionResponse, readStreamText, generateCondition, isAutoRequest };
   },
   ui(module, exports, require, globalThis) {
 'use strict';
@@ -2305,7 +2354,7 @@ require('./prompt.js');
 const { makeBeforeRequest, stripRulesBlockFromText } = globalThis.PpcPrompt;
 
 const modes = { normal: '정상', unrecognized: '인지 불가', tactile: '촉감만' };
-const VERSION = '1.4.1';
+const VERSION = '1.4.2';
 const title = '페르소나 인식·상식개변·최면 제어';
 
 async function config(R) {
