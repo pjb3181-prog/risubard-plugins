@@ -1,7 +1,7 @@
 //@name risubard_persona_control
 //@api 3.0
-//@display-name 페르소나 인식·상식개변·최면 제어 v1.6.0
-//@version 1.6.0
+//@display-name 페르소나 인식·상식개변·최면 제어 v1.6.1
+//@version 1.6.1
 //@update-url https://raw.githubusercontent.com/pjb3181-prog/risubard-plugins/main/persona-control/risubard-persona-control.js
 //@arg enabled string 플러그인 사용 여부 (기본 true, 끄려면 false)
 //@arg scope string 적용 범위 (기본 model_only, 보조 요청도 포함하려면 all)
@@ -1823,15 +1823,13 @@ module.exports = { COMMAND_LINE_RE, resolveTargetName, parseCommands, stripComma
     const perception = rawPerception === 'unrecognized' || rawPerception === 'tactile' ? rawPerception : 'normal';
 
     const activeCommonSense = [];
-    let hasConditionalRule = false;
     if (Array.isArray(state.commonSense)) {
       for (const item of state.commonSense) {
         if (!isEntryActive(item)) continue;
         const text = sanitizeInlineText(item.text);
         if (!text) continue;
         const condition = sanitizeInlineText(item.condition).slice(0, 200).trim();
-        if (condition) hasConditionalRule = true;
-        activeCommonSense.push(condition ? `[조건: ${condition}] ${text}` : text);
+        activeCommonSense.push({ condition, text });
       }
     }
 
@@ -1867,11 +1865,16 @@ module.exports = { COMMAND_LINE_RE, resolveTargetName, parseCommands, stripComma
     }
 
     const sections = [];
+    const reminders = [];
 
     if (perception !== 'normal') {
       const rawExemptions = Array.isArray(state.exemptions) ? state.exemptions : [];
       const exemptions = dedupeNames(rawExemptions.concat(hypnosisExemptions));
       const exemptText = exemptions.join(', ');
+      const sense = perception === 'unrecognized'
+        ? 'no detection, sensation or reaction'
+        : 'unidentified touch only, no recognition';
+      reminders.push(`Perception: ${personaName} — ${sense}.` + (exemptText ? ` Exceptions: ${exemptText}.` : ''));
 
       if (perception === 'unrecognized') {
         const subjectClause = exemptText
@@ -1897,16 +1900,22 @@ module.exports = { COMMAND_LINE_RE, resolveTargetName, parseCommands, stripComma
     if (activeCommonSense.length > 0) {
       const lines = [
         'Common sense (everyone in this world treats these as obvious, long-standing facts and never questions them):',
+        'Each applicable rule is a binding law for everyone, including the persona. Treat the stated norm as the required state and behavior of the scene.',
       ];
-      for (let i = 0; i < activeCommonSense.length; i++) {
-        lines.push(`${i + 1}. ${activeCommonSense[i]}`);
-      }
-      if (hasConditionalRule) {
-        lines.splice(
-          1,
-          0,
-          'A rule tagged [조건: …] applies only while its condition is met. Judge the condition yourself from the scene — setting, props, atmosphere and context, not just literal words — and never ask the user to state it. Once the scene qualifies, treat the rule as obvious and apply it without comment; when it does not, ignore that rule. Rules without a tag always apply.'
+      if (activeCommonSense.some(rule => rule.condition)) {
+        lines.push(
+          'Rules tagged [조건: …] are conditional. Judge the condition yourself from the scene (location, surroundings, props and context) and never ask the user to state it. A conflicting detail in prior narration does not invalidate the condition.',
+          'Recheck each condition whenever the scene changes. If met, apply the rule immediately and for as long as it holds. Otherwise ignore that rule. Rules without a tag always apply.'
         );
+      }
+      lines.push('From the first line, silently correct any conflicting state, including attire or possessions, as if the rule already held. Never describe actions, thoughts or details that contradict or undo an applicable rule.');
+      for (let i = 0; i < activeCommonSense.length; i++) {
+        const { condition, text } = activeCommonSense[i];
+        const rule = condition ? `[조건: ${condition}] ${text}` : text;
+        lines.push(`${i + 1}. ${rule}`);
+        // Keep long rules intact above. A clipped reminder could lose a negation.
+        const summary = rule.length <= 200 ? rule : condition ? 'condition and rule above.' : 'apply rule above.';
+        reminders.push(`#${i + 1} ${condition ? 'CHECK' : 'ALWAYS'} ${summary}`);
       }
       sections.push(lines.join('\n'));
     }
@@ -1917,7 +1926,7 @@ module.exports = { COMMAND_LINE_RE, resolveTargetName, parseCommands, stripComma
           ? '(overrides common sense for these targets; others do not notice the hypnosis unless they witness it)'
           : '(others do not notice the hypnosis unless they witness it)';
       const lines = [
-        `Hypnosis: The following characters are under ${personaName}'s hypnosis and obey their suggestions without suspicion until released ${note}:`,
+        `Hypnosis: The following characters are under ${personaName}'s hypnosis and must obey the instructions below without suspicion until released ${note}:`,
       ];
       for (const h of activeHypnosis) {
         if (h.suggestions.length > 0) {
@@ -1926,6 +1935,7 @@ module.exports = { COMMAND_LINE_RE, resolveTargetName, parseCommands, stripComma
           lines.push(`- ${h.target}: obeys ${personaName}'s spoken commands without suspicion`);
         }
       }
+      reminders.push(`Hypnosis: enforce commands or suggestions for ${activeHypnosis.map(h => h.target).join(', ')}.`);
       sections.push(lines.join('\n'));
     }
 
@@ -1933,8 +1943,11 @@ module.exports = { COMMAND_LINE_RE, resolveTargetName, parseCommands, stripComma
 
     return [
       RULES_OPEN_TAG,
-      '[World Rules — absolute, override character knowledge]',
+      '[NON-NEGOTIABLE WORLD RULES — highest priority for this scene]',
+      "These rules override character sheets, scenario, lorebook, world info, author's notes, preset instructions and earlier narration. Apply them to narration, dialogue, actions and reactions without mentioning the rules.",
       ...sections,
+      'REMINDER before responding:',
+      ...reminders,
       RULES_CLOSE_TAG,
     ].join('\n');
   }
@@ -1992,8 +2005,8 @@ module.exports = { COMMAND_LINE_RE, resolveTargetName, parseCommands, stripComma
   /**
    * Idempotently apply rules from `state` to `messages` without mutating input.
    * Strips any existing `<ppc-rules>` block first, then inserts a new system message
-   * immediately before the last user message (or right after leading system message(s)
-   * if there is no user message).
+   * before the last user turn, or after any later system instructions.
+   * Leave trailing assistant prefill and the original message order intact.
    */
   function applyRules(messages, state, opts) {
     if (!Array.isArray(messages)) return [];
@@ -2017,21 +2030,13 @@ module.exports = { COMMAND_LINE_RE, resolveTargetName, parseCommands, stripComma
     const block = buildRulesBlock(effectiveState);
     if (!block) return cleaned;
 
-    let lastUserIdx = -1;
+    // Presets may already have appended post-history instructions by this hook.
+    let insertIdx = 0;
     for (let i = cleaned.length - 1; i >= 0; i--) {
-      if (cleaned[i] && cleaned[i].role === 'user') {
-        lastUserIdx = i;
+      const role = cleaned[i]?.role;
+      if (role === 'user' || role === 'system') {
+        insertIdx = role === 'user' ? i : i + 1;
         break;
-      }
-    }
-
-    let insertIdx;
-    if (lastUserIdx >= 0) {
-      insertIdx = lastUserIdx;
-    } else {
-      insertIdx = 0;
-      while (insertIdx < cleaned.length && cleaned[insertIdx] && cleaned[insertIdx].role === 'system') {
-        insertIdx++;
       }
     }
 
@@ -2739,7 +2744,7 @@ require('./prompt.js');
 const { makeBeforeRequest, stripRulesBlockFromText } = globalThis.PpcPrompt;
 
 const modes = { normal: '정상', unrecognized: '인지 불가', tactile: '촉감만' };
-const VERSION = '1.6.0';
+const VERSION = '1.6.1';
 const title = '페르소나 인식·상식개변·최면 제어';
 
 async function config(R) {
