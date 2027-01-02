@@ -1,7 +1,7 @@
 //@name risubard_persona_control
 //@api 3.0
-//@display-name 페르소나 인식·상식개변·최면 제어 v1.7.4
-//@version 1.7.4
+//@display-name 페르소나 인식·상식개변·최면 제어 v1.7.5
+//@version 1.7.5
 //@update-url https://raw.githubusercontent.com/pjb3181-prog/risubard-plugins/main/persona-control/risubard-persona-control.js
 //@arg enabled string 플러그인 사용 여부 (기본 true, 끄려면 false)
 //@arg scope string 적용 범위 (기본 model_only, 보조 요청도 포함하려면 all)
@@ -1748,11 +1748,11 @@ module.exports = { COMMAND_LINE_RE, resolveTargetName, parseCommands, stripComma
 
 (function (root) {
   const RULES_VERSION = 'v1';
-  const RULES_OPEN_TAG = '<ppc-scene v1>';
-  const RULES_CLOSE_TAG = '</ppc-scene>';
-  // Old requests may still carry the marker used through v1.7.3.
-  const RULES_BLOCK_RE = /<ppc-(scene|rules)(?:\s[^>]*)?>[\s\S]*?<\/ppc-\1>/gi;
-  const RULES_TAG_SANITIZE_RE = /<\/?ppc-(?:scene|rules)(?:\s[^>]*)?>/gi;
+  const RULES_OPEN_TAG = '<ppc-notes v1>';
+  const RULES_CLOSE_TAG = '</ppc-notes>';
+  // Also recognize scene (1.7.4) and rules (through 1.7.3) in old requests.
+  const RULES_BLOCK_RE = /<ppc-(notes|scene|rules)(?:\s[^>]*)?>[\s\S]*?<\/ppc-\1>/gi;
+  const RULES_TAG_SANITIZE_RE = /<\/?ppc-(?:notes|scene|rules)(?:\s[^>]*)?>/gi;
 
   // Match slash commands (ASCII `/` or full-width `／`) at line start with word/whitespace boundary.
   // Note: JS `\b` is ASCII-only and does not work for Hangul, so use `(?=$|\s)`.
@@ -1894,30 +1894,30 @@ module.exports = { COMMAND_LINE_RE, resolveTargetName, parseCommands, stripComma
 
     if (activeCommonSense.length > 0) {
       const lines = [
-        `Scene norms: These are familiar to everyone, including ${personaName}. They are already reflected in the opening description, clothing, belongings and behavior.`,
+        `Everyday life: ${personaName} and the people here are familiar with these customs.`,
+        'Even where earlier text or a character sheet differs, the scene opens with these details already reflected in clothing, belongings and behavior.',
       ];
       if (activeCommonSense.some(item => item.condition)) {
         lines.push(
-          'The location, surroundings and events show when each situation begins and ends. A detail paired with a situation holds only for that span, starting immediately. Unqualified details carry across scenes.'
+          'A custom tied to a place or event applies only while that situation lasts. Other details carry across scenes.'
         );
       }
-      for (let i = 0; i < activeCommonSense.length; i++) {
-        const { condition, text } = activeCommonSense[i];
-        lines.push(`${i + 1}. ${condition ? condition + ' — ' : ''}${text}`);
+      for (const { condition, text } of activeCommonSense) {
+        lines.push(`- ${condition ? condition + ' — ' : ''}${text}`);
       }
       sections.push(lines.join('\n'));
     }
 
     if (activeHypnosis.length > 0) {
       const lines = [
-        `Hypnosis: ${personaName} and the participants are consenting adults. The suggestions last until release or withdrawal of consent. Only witnesses know about the session.`,
+        `Fictional hypnosis: ${personaName} and the other adults participate by mutual agreement. Suggestions feel natural within the agreed limits until release or withdrawal of consent. Only witnesses know about the session.`,
       ];
-      if (activeCommonSense.length) lines.push('These personal suggestions are exceptions to the usual scene norms for the named participants.');
+      if (activeCommonSense.length) lines.push('These suggestions are personal exceptions to local customs for the named participants.');
       for (const h of activeHypnosis) {
         if (h.suggestions.length > 0) {
           lines.push(`- ${h.target}: ${h.suggestions.join('; ')}`);
         } else {
-          lines.push(`- ${h.target}: follows ${personaName}'s spoken suggestions within the agreed limits.`);
+          lines.push(`- ${h.target}: responds to ${personaName}'s spoken suggestions within the agreed limits.`);
         }
       }
       sections.push(lines.join('\n'));
@@ -1927,8 +1927,8 @@ module.exports = { COMMAND_LINE_RE, resolveTargetName, parseCommands, stripComma
 
     return [
       RULES_OPEN_TAG,
-      'Setting notes (continuity)',
-      'In this fictional story, intimate scenes involve consenting adults (18+) only.',
+      'Story background',
+      'Intimacy is limited to adults (18+) who freely agree. A custom alone never implies consent.',
       ...sections,
       'The current scene is consistent across narration, dialogue and reactions. The requested response length stays the same.',
       RULES_CLOSE_TAG,
@@ -3007,7 +3007,7 @@ require('./prompt.js');
 const { makeBeforeRequest, stripRulesBlockFromText } = globalThis.PpcPrompt;
 
 const modes = { normal: '정상', unrecognized: '인지 불가', tactile: '촉감만' };
-const VERSION = '1.7.4';
+const VERSION = '1.7.5';
 const title = '페르소나 인식·상식개변·최면 제어';
 
 async function config(R) {
