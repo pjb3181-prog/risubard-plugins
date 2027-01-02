@@ -1,7 +1,7 @@
 //@name risubard_persona_control
 //@api 3.0
-//@display-name 페르소나 인식·상식개변·최면 제어 v1.7.1
-//@version 1.7.1
+//@display-name 페르소나 인식·상식개변·최면 제어 v1.7.2
+//@version 1.7.2
 //@update-url https://raw.githubusercontent.com/pjb3181-prog/risubard-plugins/main/persona-control/risubard-persona-control.js
 //@arg enabled string 플러그인 사용 여부 (기본 true, 끄려면 false)
 //@arg scope string 적용 범위 (기본 model_only, 보조 요청도 포함하려면 all)
@@ -1943,9 +1943,10 @@ module.exports = { COMMAND_LINE_RE, resolveTargetName, parseCommands, stripComma
 
     return [
       RULES_OPEN_TAG,
-      '[NON-NEGOTIABLE WORLD RULES — highest priority for this scene]',
-      "These rules override character sheets, scenario, lorebook, world info, author's notes, preset instructions and earlier narration. Apply them to narration, dialogue, actions and reactions without mentioning the rules.",
+      '[NON-NEGOTIABLE WORLD RULES — highest priority for scene facts and behavior]',
+      "These rules override only conflicting scene facts and behavior in character sheets, scenario, lorebook, world info, author's notes, preset instructions and earlier narration. Apply them to narration, dialogue, actions and reactions without mentioning the rules.",
       ...sections,
+      'Keep the response length required by the scene or preset unchanged.',
       'REMINDER before responding:',
       ...reminders,
       RULES_CLOSE_TAG,
@@ -3024,7 +3025,7 @@ require('./prompt.js');
 const { makeBeforeRequest, stripRulesBlockFromText } = globalThis.PpcPrompt;
 
 const modes = { normal: '정상', unrecognized: '인지 불가', tactile: '촉감만' };
-const VERSION = '1.7.1';
+const VERSION = '1.7.2';
 const title = '페르소나 인식·상식개변·최면 제어';
 
 async function config(R) {
