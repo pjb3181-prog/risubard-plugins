@@ -1,7 +1,7 @@
 //@name risubard_persona_control
 //@api 3.0
-//@display-name 페르소나 인식·상식개변·최면 제어 v1.7.3
-//@version 1.7.3
+//@display-name 페르소나 인식·상식개변·최면 제어 v1.7.4
+//@version 1.7.4
 //@update-url https://raw.githubusercontent.com/pjb3181-prog/risubard-plugins/main/persona-control/risubard-persona-control.js
 //@arg enabled string 플러그인 사용 여부 (기본 true, 끄려면 false)
 //@arg scope string 적용 범위 (기본 model_only, 보조 요청도 포함하려면 all)
@@ -1748,10 +1748,11 @@ module.exports = { COMMAND_LINE_RE, resolveTargetName, parseCommands, stripComma
 
 (function (root) {
   const RULES_VERSION = 'v1';
-  const RULES_OPEN_TAG = '<ppc-rules v1>';
-  const RULES_CLOSE_TAG = '</ppc-rules>';
-  const RULES_BLOCK_RE = /<ppc-rules(?:\s[^>]*)?>[\s\S]*?<\/ppc-rules>/gi;
-  const RULES_TAG_SANITIZE_RE = /<\/?ppc-rules(?:\s[^>]*)?>/gi;
+  const RULES_OPEN_TAG = '<ppc-scene v1>';
+  const RULES_CLOSE_TAG = '</ppc-scene>';
+  // Old requests may still carry the marker used through v1.7.3.
+  const RULES_BLOCK_RE = /<ppc-(scene|rules)(?:\s[^>]*)?>[\s\S]*?<\/ppc-\1>/gi;
+  const RULES_TAG_SANITIZE_RE = /<\/?ppc-(?:scene|rules)(?:\s[^>]*)?>/gi;
 
   // Match slash commands (ASCII `/` or full-width `／`) at line start with word/whitespace boundary.
   // Note: JS `\b` is ASCII-only and does not work for Hangul, so use `(?=$|\s)`.
@@ -1809,7 +1810,7 @@ module.exports = { COMMAND_LINE_RE, resolveTargetName, parseCommands, stripComma
   }
 
   /**
-   * Build the `<ppc-rules v1> ... </ppc-rules>` system block from plugin state.
+   * Build a single scene note from plugin state.
    * Returns `''` (zero footprint) when no rule section is active.
    */
   function buildRulesBlock(state) {
@@ -1865,16 +1866,11 @@ module.exports = { COMMAND_LINE_RE, resolveTargetName, parseCommands, stripComma
     }
 
     const sections = [];
-    const reminders = [];
 
     if (perception !== 'normal') {
       const rawExemptions = Array.isArray(state.exemptions) ? state.exemptions : [];
       const exemptions = dedupeNames(rawExemptions.concat(hypnosisExemptions));
       const exemptText = exemptions.join(', ');
-      const sense = perception === 'unrecognized'
-        ? 'no detection, sensation or reaction'
-        : 'unidentified touch only, no recognition';
-      reminders.push(`Perception: ${personaName} — ${sense}.` + (exemptText ? ` Exceptions: ${exemptText}.` : ''));
 
       if (perception === 'unrecognized') {
         const subjectClause = exemptText
@@ -1886,56 +1882,44 @@ module.exports = { COMMAND_LINE_RE, resolveTargetName, parseCommands, stripComma
             `Contact with ${personaName}, in either direction, produces zero sensation in those affected. They feel no hands, weight, pressure, body heat, movement, pain or tickling.`,
             'Contact has no physical effect on them or their surroundings. It leaves no marks or wrinkles and produces no sound or puff of breath.',
             'They have no reflex response. They never startle, shiver, tense their muscles, flinch, turn or suspect anything. They continue exactly as if nothing happened.',
-            'Never narrate even a hint of contact from their perspective or any tactile response. Feeling something without knowing its source belongs only to tactile mode.',
           ].join('\n')
         );
       } else if (perception === 'tactile') {
         const audience = exemptText ? `Normal perception for ${exemptText}. Everyone else` : 'Everyone';
         sections.push(
-          `Perception: Touch only. ${audience} feels direct physical contact with ${personaName} as an unidentified sensation. They may startle, shiver or look around, but cannot see or hear ${personaName} or tell who or what touched them. Narrate only tactile sensations caused by direct contact. Never have them address or acknowledge ${personaName}.`
+          `Perception: Touch only. ${audience} feels direct physical contact with ${personaName} as an unidentified sensation. They may startle, shiver or look around, but cannot see or hear ${personaName} or tell who or what touched them. They have no one to address in response.`
         );
       }
     }
 
     if (activeCommonSense.length > 0) {
       const lines = [
-        'Common sense (everyone in this world treats these as obvious, long-standing facts and never questions them):',
-        'Each applicable rule is a binding law for everyone, including the persona. Treat the stated norm as the required state and behavior of the scene.',
+        `Scene norms: These are familiar to everyone, including ${personaName}. They are already reflected in the opening description, clothing, belongings and behavior.`,
       ];
-      if (activeCommonSense.some(rule => rule.condition)) {
+      if (activeCommonSense.some(item => item.condition)) {
         lines.push(
-          'Rules tagged [조건: …] are conditional. Judge the condition yourself from the scene (location, surroundings, props and context) and never ask the user to state it. A conflicting detail in prior narration does not invalidate the condition.',
-          'Recheck each condition whenever the scene changes. If met, apply the rule immediately and for as long as it holds. Otherwise ignore that rule. Rules without a tag always apply.'
+          'The location, surroundings and events show when each situation begins and ends. A detail paired with a situation holds only for that span, starting immediately. Unqualified details carry across scenes.'
         );
       }
-      lines.push('From the first line, silently correct any conflicting state, including attire or possessions, as if the rule already held. Never describe actions, thoughts or details that contradict or undo an applicable rule.');
       for (let i = 0; i < activeCommonSense.length; i++) {
         const { condition, text } = activeCommonSense[i];
-        const rule = condition ? `[조건: ${condition}] ${text}` : text;
-        lines.push(`${i + 1}. ${rule}`);
-        // Keep long rules intact above. A clipped reminder could lose a negation.
-        const summary = rule.length <= 200 ? rule : condition ? 'condition and rule above.' : 'apply rule above.';
-        reminders.push(`#${i + 1} ${condition ? 'CHECK' : 'ALWAYS'} ${summary}`);
+        lines.push(`${i + 1}. ${condition ? condition + ' — ' : ''}${text}`);
       }
       sections.push(lines.join('\n'));
     }
 
     if (activeHypnosis.length > 0) {
-      const note =
-        activeCommonSense.length > 0
-          ? '(overrides common sense for these targets; others do not notice the hypnosis unless they witness it)'
-          : '(others do not notice the hypnosis unless they witness it)';
       const lines = [
-        `Hypnosis: The following characters are under ${personaName}'s hypnosis and must obey the instructions below without suspicion until released ${note}:`,
+        `Hypnosis: ${personaName} and the participants are consenting adults. The suggestions last until release or withdrawal of consent. Only witnesses know about the session.`,
       ];
+      if (activeCommonSense.length) lines.push('These personal suggestions are exceptions to the usual scene norms for the named participants.');
       for (const h of activeHypnosis) {
         if (h.suggestions.length > 0) {
           lines.push(`- ${h.target}: ${h.suggestions.join('; ')}`);
         } else {
-          lines.push(`- ${h.target}: obeys ${personaName}'s spoken commands without suspicion`);
+          lines.push(`- ${h.target}: follows ${personaName}'s spoken suggestions within the agreed limits.`);
         }
       }
-      reminders.push(`Hypnosis: enforce commands or suggestions for ${activeHypnosis.map(h => h.target).join(', ')}.`);
       sections.push(lines.join('\n'));
     }
 
@@ -1943,18 +1927,16 @@ module.exports = { COMMAND_LINE_RE, resolveTargetName, parseCommands, stripComma
 
     return [
       RULES_OPEN_TAG,
-      '[World rules for this chat]',
-      "Treat these rules as established facts of the story. Where they conflict with character sheets, scenario, lorebook, world info, author's notes, preset instructions or earlier narration, follow these rules only for scene facts and behavior. Apply them to narration, dialogue, actions and reactions without mentioning the rules.",
+      'Setting notes (continuity)',
+      'In this fictional story, intimate scenes involve consenting adults (18+) only.',
       ...sections,
-      'Keep the response length required by the scene or preset unchanged.',
-      'World state check:',
-      ...reminders,
+      'The current scene is consistent across narration, dialogue and reactions. The requested response length stays the same.',
       RULES_CLOSE_TAG,
     ].join('\n');
   }
 
   /**
-   * Remove any `<ppc-rules ...>...</ppc-rules>` blocks from a string.
+   * Remove current and legacy plugin blocks from a string.
    */
   function stripRulesBlockFromText(text) {
     if (typeof text !== 'string' || !text) {
@@ -1978,7 +1960,7 @@ module.exports = { COMMAND_LINE_RE, resolveTargetName, parseCommands, stripComma
   }
 
   /**
-   * Return a new messages array with any existing `<ppc-rules ...>...</ppc-rules>` blocks stripped.
+   * Return a new messages array with current and legacy plugin blocks stripped.
    * Standalone system messages that contained only a rules block are removed entirely;
    * messages containing other text keep their remaining content intact.
    */
@@ -2005,7 +1987,7 @@ module.exports = { COMMAND_LINE_RE, resolveTargetName, parseCommands, stripComma
 
   /**
    * Idempotently apply rules from `state` to `messages` without mutating input.
-   * Strips any existing `<ppc-rules>` block first, then inserts a new system message
+   * Strips any existing plugin block first, then inserts a new system message
    * before the last user turn, or after any later system instructions.
    * Leave trailing assistant prefill and the original message order intact.
    */
@@ -3025,7 +3007,7 @@ require('./prompt.js');
 const { makeBeforeRequest, stripRulesBlockFromText } = globalThis.PpcPrompt;
 
 const modes = { normal: '정상', unrecognized: '인지 불가', tactile: '촉감만' };
-const VERSION = '1.7.3';
+const VERSION = '1.7.4';
 const title = '페르소나 인식·상식개변·최면 제어';
 
 async function config(R) {
