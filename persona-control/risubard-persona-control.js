@@ -1,7 +1,7 @@
 //@name risubard_persona_control
 //@api 3.0
-//@display-name 페르소나 인식·상식개변·최면 제어 v1.7.0
-//@version 1.7.0
+//@display-name 페르소나 인식·상식개변·최면 제어 v1.7.1
+//@version 1.7.1
 //@update-url https://raw.githubusercontent.com/pjb3181-prog/risubard-plugins/main/persona-control/risubard-persona-control.js
 //@arg enabled string 플러그인 사용 여부 (기본 true, 끄려면 false)
 //@arg scope string 적용 범위 (기본 model_only, 보조 요청도 포함하려면 all)
@@ -2292,9 +2292,12 @@ function chunkText(v) {
 const isStreamLike = v => !!v && typeof v === 'object' && typeof v.getReader === 'function';
 const isAsyncIterable = v => !!v && typeof v === 'object' && typeof v[Symbol.asyncIterator] === 'function';
 
-function mergePiece(text, piece) {
+function mergePiece(text, chunk) {
+  // RisuBard rewrites the closing </Thoughts> on every reasoning update.
+  // Slot 0 is a full snapshot even when the previous frame isn't a prefix.
+  if (chunk && typeof chunk === 'object' && typeof chunk[0] === 'string') return chunk[0];
+  const piece = chunkText(chunk);
   if (!piece) return text;
-  // RisuBard streams cumulative text; fall back to appending for delta-like chunks.
   return piece.startsWith(text) ? piece : text + piece;
 }
 
@@ -2311,7 +2314,7 @@ async function readStreamText(stream, state = {}) {
     const { done, value } = await reader.read();
     if (done) break;
     if (state.firstChunk === undefined) state.firstChunk = value;
-    text = mergePiece(text, chunkText(value));
+    text = mergePiece(text, value);
   }
   return text;
 }
@@ -2321,7 +2324,7 @@ async function readIterableText(iter, state) {
   for await (const value of iter) {
     if (state.stopped) break;
     if (state.firstChunk === undefined) state.firstChunk = value;
-    text = mergePiece(text, chunkText(value));
+    text = mergePiece(text, value);
   }
   return text;
 }
@@ -2333,7 +2336,7 @@ async function readAny(v, state, depth = 0) {
   if (isStreamLike(v)) return readStreamText(v, state);
   if (isAsyncIterable(v)) return readIterableText(v, state);
   if (v && typeof v === 'object' && depth < 3) {
-    if (Array.isArray(v)) return v.reduce((t, x) => mergePiece(t, chunkText(x)), '');
+    if (Array.isArray(v)) return v.reduce(mergePiece, '');
     if (v.body && (isStreamLike(v.body) || isAsyncIterable(v.body))) return readAny(v.body, state, depth + 1);
     if (v.result && typeof v.result === 'object') return readAny(v.result, state, depth + 1);
     if (typeof v.text === 'function') { const t = await v.text(); return typeof t === 'string' ? t : ''; }
@@ -2793,16 +2796,50 @@ const object = v => !!v && typeof v === 'object' && !Array.isArray(v);
 const only = (v, keys) => Object.keys(v).every(k => keys.includes(k));
 const invalid = error => ({ reply: '', changes: [], errors: [error] });
 
+// Recover one top-level object surrounded by prose. Never choose between
+// competing drafts or promote a nested object out of an array.
+function findPlanObject(body) {
+  const start = body.indexOf('{');
+  if (start < 0 || /\[\s*$|}|<think(?:ing)?>|<thoughts?>/i.test(body.slice(0, start))) return '';
+  let depth = 0, quoted = false;
+  for (let i = start; i < body.length; i++) {
+    const ch = body[i];
+    if (quoted && ch === '\\') { i++; continue; }
+    if (ch === '"') quoted = !quoted;
+    if (quoted) continue;
+    if (ch === '{') depth++;
+    if (ch === '}' && --depth === 0) {
+      if (/[{}]|^\s*\]/.test(body.slice(i + 1))) return '';
+      return body.slice(start, i + 1);
+    }
+  }
+  return '';
+}
+
+function jsonError(message, body) {
+  if (!body || /<think(?:ing)?>|<thoughts?>/i.test(body)) return invalid(message);
+  const chars = Array.from(body.replace(/\s+/g, ' ').trim());
+  const excerpt = chars.slice(0, 60).join('') + (chars.length > 60 ? '…' : '');
+  return invalid(message + ' 응답 일부 · ' + excerpt);
+}
+
 function parseAiPlan(text) {
   if (typeof text !== 'string' || !text.trim()) return invalid('보조 모델의 답변이 비어 있어.');
+  // Strip reasoning outside the JSON only. Preserve literal tags in setting values.
+  const unfenced = stripThoughts(text, true).trim()
+    .replace(/^(\x60{3}|~~~)(?:json)?\s*([\s\S]*?)\s*\1$/i, '$2');
+  const body = stripThoughts(unfenced, true);
   let plan;
   try {
-    // Strip reasoning outside the JSON only. Preserve literal tags in setting values.
-    const body = stripThoughts(text, true).trim()
-      .replace(/^(\x60{3}|~~~)(?:json)?\s*([\s\S]*?)\s*\1$/i, '$2');
-    plan = JSON.parse(stripThoughts(body, true));
+    plan = JSON.parse(body);
   } catch {
-    return invalid('보조 모델이 올바른 JSON을 보내지 않았어. 요청을 다시 보내 줘.');
+    const candidate = findPlanObject(body);
+    if (!candidate) return jsonError('보조 모델 응답에서 완전한 JSON 객체 하나를 찾지 못했어.', body);
+    try {
+      plan = JSON.parse(candidate);
+    } catch {
+      return jsonError('보조 모델 응답의 JSON 문법이 잘못됐어.', candidate);
+    }
   }
   if (!object(plan) || !only(plan, ['reply', 'changes']) || typeof plan.reply !== 'string' ||
       !plan.reply.trim() || !Array.isArray(plan.changes)) return invalid('답변에 reply와 changes가 필요해.');
@@ -2987,7 +3024,7 @@ require('./prompt.js');
 const { makeBeforeRequest, stripRulesBlockFromText } = globalThis.PpcPrompt;
 
 const modes = { normal: '정상', unrecognized: '인지 불가', tactile: '촉감만' };
-const VERSION = '1.7.0';
+const VERSION = '1.7.1';
 const title = '페르소나 인식·상식개변·최면 제어';
 
 async function config(R) {
